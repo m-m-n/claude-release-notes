@@ -1,16 +1,53 @@
 package translate
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
 )
 
+// resultEvent wraps response in agy's stream-json output: an init event
+// followed by a result event carrying the given status.
+func resultEvent(status, response string) string {
+	b, err := json.Marshal(map[string]any{
+		"event": "result",
+		"result": map[string]any{
+			"status":   status,
+			"response": response,
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return `{"event":"init","init":{"model":"m"}}` + "\n" + string(b) + "\n"
+}
+
+// promptFrom decodes the prompt from the stream-json user message written
+// to the subprocess's stdin.
+func promptFrom(t *testing.T, stdin string) string {
+	t.Helper()
+	var msg struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimRight(stdin, "\n")), &msg); err != nil {
+		t.Fatalf("stdin is not a JSON message: %v (%q)", err, stdin)
+	}
+	return msg.Message.Content
+}
+
 // wellFormedResponse builds a fake subprocess stdout response containing
 // one delimited section per entry in translations, padded with whitespace
-// around each marker/content to exercise trimming.
+// around each marker/content to exercise trimming, wrapped in a successful
+// stream-json result event.
 func wellFormedResponse(translations []string) string {
+	return resultEvent("SUCCESS", wellFormedText(translations))
+}
+
+func wellFormedText(translations []string) string {
 	var b strings.Builder
 	for i, tr := range translations {
 		n := i + 1
@@ -33,9 +70,9 @@ func TestNewTranslator_DefaultCommand(t *testing.T) {
 }
 
 func TestNewTranslator_CustomCommand(t *testing.T) {
-	tr := NewTranslator("my-fake-codex")
-	if tr.command != "my-fake-codex" {
-		t.Fatalf("expected command %q, got %q", "my-fake-codex", tr.command)
+	tr := NewTranslator("my-fake-agy")
+	if tr.command != "my-fake-agy" {
+		t.Fatalf("expected command %q, got %q", "my-fake-agy", tr.command)
 	}
 }
 
@@ -48,7 +85,7 @@ func TestTranslate_PromptAssembly(t *testing.T) {
 	var capturedStdin string
 	tr := NewTranslator("fake-command")
 	tr.run = func(command string, args []string, stdin string) (string, error) {
-		capturedStdin = stdin
+		capturedStdin = promptFrom(t, stdin)
 		return wellFormedResponse([]string{"translated one", "translated two"}), nil
 	}
 
@@ -94,7 +131,7 @@ func TestTranslate_PromptInstructionMarkdownPreservation(t *testing.T) {
 	var capturedStdin string
 	tr := NewTranslator("fake-command")
 	tr.run = func(command string, args []string, stdin string) (string, error) {
-		capturedStdin = stdin
+		capturedStdin = promptFrom(t, stdin)
 		return wellFormedResponse([]string{"訳"}), nil
 	}
 
@@ -146,7 +183,7 @@ func TestTranslate_OutputRecovery(t *testing.T) {
 func TestTranslate_SubprocessError(t *testing.T) {
 	tr := NewTranslator("fake-command")
 	tr.run = func(command string, args []string, stdin string) (string, error) {
-		return "", fmt.Errorf("codex failed: %w (stderr: boom)", errors.New("exit status 1"))
+		return "", fmt.Errorf("agy failed: %w (stderr: boom)", errors.New("exit status 1"))
 	}
 
 	got, err := tr.Translate([]string{"Body"})
@@ -158,16 +195,62 @@ func TestTranslate_SubprocessError(t *testing.T) {
 	}
 }
 
-// TestTranslate_EmptyOutput references AC-4: empty stdout yields an error.
+// TestTranslate_EmptyOutput references AC-4: empty stdout, or a result
+// event with an empty response, yields an error.
 func TestTranslate_EmptyOutput(t *testing.T) {
+	for name, out := range map[string]string{
+		"empty stdout":   "   \n\t",
+		"empty response": resultEvent("SUCCESS", "  \n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			tr := NewTranslator("fake-command")
+			tr.run = func(command string, args []string, stdin string) (string, error) {
+				return out, nil
+			}
+
+			got, err := tr.Translate([]string{"Body"})
+			if err == nil {
+				t.Fatalf("expected an error for empty output, got nil")
+			}
+			if got != nil {
+				t.Fatalf("expected no translations on error, got %v", got)
+			}
+		})
+	}
+}
+
+// TestTranslate_ResultNotSuccess checks that a result event whose status is
+// not SUCCESS yields an error carrying agy's error text, even when exit
+// status was zero.
+func TestTranslate_ResultNotSuccess(t *testing.T) {
 	tr := NewTranslator("fake-command")
 	tr.run = func(command string, args []string, stdin string) (string, error) {
-		return "   \n\t", nil
+		return `{"event":"result","result":{"status":"ERROR","response":"","error":"quota exhausted"}}` + "\n", nil
 	}
 
 	got, err := tr.Translate([]string{"Body"})
 	if err == nil {
-		t.Fatalf("expected an error for empty output, got nil")
+		t.Fatalf("expected an error, got nil")
+	}
+	if !strings.Contains(err.Error(), "quota exhausted") {
+		t.Fatalf("expected the error to carry agy's error text, got %v", err)
+	}
+	if got != nil {
+		t.Fatalf("expected no translations on error, got %v", got)
+	}
+}
+
+// TestTranslate_MissingResultEvent checks that output without a result
+// event yields an error.
+func TestTranslate_MissingResultEvent(t *testing.T) {
+	tr := NewTranslator("fake-command")
+	tr.run = func(command string, args []string, stdin string) (string, error) {
+		return `{"event":"init","init":{"model":"m"}}` + "\n" + wellFormedText([]string{"訳"}), nil
+	}
+
+	got, err := tr.Translate([]string{"Body"})
+	if err == nil {
+		t.Fatalf("expected an error, got nil (result: %v)", got)
 	}
 	if got != nil {
 		t.Fatalf("expected no translations on error, got %v", got)
@@ -195,8 +278,9 @@ func TestTranslate_MissingDelimiter(t *testing.T) {
 }
 
 // TestTranslate_InvocationArgs references AC-6: the subprocess is invoked
-// with the fixed translation arguments, the prompt on stdin, and "-" as the
-// final argument so the prompt is read from stdin rather than argv.
+// with the fixed translation arguments, "-p=" as the final argument so agy
+// runs in print mode with an empty argv prompt, and the prompt sent on stdin
+// as a single stream-json user message.
 func TestTranslate_InvocationArgs(t *testing.T) {
 	sections := []string{"Body A"}
 
@@ -215,28 +299,40 @@ func TestTranslate_InvocationArgs(t *testing.T) {
 	if gotCommand != "fake-command-name" {
 		t.Fatalf("expected command %q, got %q", "fake-command-name", gotCommand)
 	}
-	if len(gotArgs) == 0 || gotArgs[len(gotArgs)-1] != "-" {
-		t.Fatalf("expected %q as the final argument, got %v", "-", gotArgs)
+	if len(gotArgs) == 0 || gotArgs[len(gotArgs)-1] != "-p=" {
+		t.Fatalf("expected %q as the final argument, got %v", "-p=", gotArgs)
 	}
-	if !strings.Contains(gotStdin, sections[0]) {
-		t.Fatalf("expected stdin to contain the section body, got %q", gotStdin)
+
+	lines := strings.Split(strings.TrimRight(gotStdin, "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected one stream-json line on stdin, got %d: %q", len(lines), gotStdin)
+	}
+	var msg struct {
+		Event   string `json:"event"`
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &msg); err != nil {
+		t.Fatalf("stdin is not a JSON message: %v (%q)", err, gotStdin)
+	}
+	if msg.Event != "user" {
+		t.Fatalf("expected event %q, got %q", "user", msg.Event)
+	}
+	if msg.Message.Content != buildPrompt(sections) {
+		t.Fatalf("expected the message content to be the assembled prompt, got %q", msg.Message.Content)
 	}
 }
 
-// TestDefaultArgs_LiteLLMRoute pins the arguments that keep translation off
-// the Claude subscription quota: the codex "exec" subcommand, the LiteLLM
-// profile, and the model served through it. A silent change here would send
-// the run back to the quota that used to fail it.
-func TestDefaultArgs_LiteLLMRoute(t *testing.T) {
+// TestDefaultArgs_AgyRoute pins the arguments that select the translation
+// model and the stream-json input and output of agy's print mode.
+func TestDefaultArgs_AgyRoute(t *testing.T) {
 	args := defaultArgs()
 
-	if len(args) == 0 || args[0] != "exec" {
-		t.Fatalf("expected %q as the first argument, got %v", "exec", args)
-	}
-
 	for _, pair := range []struct{ flag, value string }{
-		{"-p", "litellm"},
-		{"-m", "muse-spark-contributor"},
+		{"--model", "gemini-4-hydrogen-medium"},
+		{"--input-format", "stream-json"},
+		{"--output-format", "stream-json"},
 	} {
 		idx := -1
 		for i, a := range args {
@@ -258,9 +354,10 @@ func TestDefaultArgs_LiteLLMRoute(t *testing.T) {
 // one Translator cannot mutate the arguments of another.
 func TestDefaultArgs_NotShared(t *testing.T) {
 	first := defaultArgs()
+	want := first[0]
 	first[0] = "mutated"
 
-	if second := defaultArgs(); second[0] != "exec" {
+	if second := defaultArgs(); second[0] != want {
 		t.Fatalf("defaultArgs returned a shared slice: got %q after mutating an earlier result", second[0])
 	}
 }

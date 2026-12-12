@@ -1,32 +1,33 @@
 // Package translate turns a batch of English release-note bodies into
-// Japanese via a single `codex exec` subprocess call, recovering the
+// Japanese via a single `agy` print-mode subprocess call, recovering the
 // per-release translations from its combined output.
 package translate
 
 import (
+	"bufio"
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strings"
 )
 
-// defaultCommand is the translation subprocess. Routing the request through
-// codex - and from there the local LiteLLM proxy - keeps translation off the
-// Claude subscription quota, whose weekly limit otherwise fails the run.
-const defaultCommand = "codex"
+// defaultCommand is the translation subprocess.
+const defaultCommand = "agy"
 
-// defaultArgs returns the fixed arguments passed to the command. The profile
-// and model select the LiteLLM route; the trailing "-" makes codex read the
-// prompt from stdin. A fresh slice is returned on every call so a caller
+// defaultArgs returns the fixed arguments passed to the command. The prompt
+// goes to stdin as a stream-json message, and the answer comes back in the
+// stream-json result event. The trailing "-p=" turns on print mode with an
+// empty argv prompt. A fresh slice is returned on every call so a caller
 // cannot mutate the defaults for later Translators.
 func defaultArgs() []string {
 	return []string{
-		"exec",
-		"-p", "litellm",
-		"-m", "muse-spark-contributor",
-		"--sandbox", "read-only",
-		"--skip-git-repo-check",
-		"-",
+		"--model", "gemini-4-hydrogen-medium",
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--sandbox",
+		"--disable-slash-commands",
+		"-p=",
 	}
 }
 
@@ -44,7 +45,7 @@ type Translator struct {
 	run     runFunc
 }
 
-// NewTranslator returns a Translator that invokes command (default "codex"
+// NewTranslator returns a Translator that invokes command (default "agy"
 // when empty) with the fixed translation arguments, writing the assembled
 // prompt to its stdin.
 func NewTranslator(command string) *Translator {
@@ -59,9 +60,12 @@ func NewTranslator(command string) *Translator {
 // translations - when the subprocess fails, produces empty output, or any
 // section cannot be recovered from the output.
 func (t *Translator) Translate(sections []string) ([]string, error) {
-	prompt := buildPrompt(sections)
+	stdin, err := encodeInput(buildPrompt(sections))
+	if err != nil {
+		return nil, fmt.Errorf("translate: %w", err)
+	}
 
-	stdout, err := t.run(t.command, t.args, prompt)
+	stdout, err := t.run(t.command, t.args, stdin)
 	if err != nil {
 		return nil, fmt.Errorf("translate: %w", err)
 	}
@@ -70,7 +74,60 @@ func (t *Translator) Translate(sections []string) ([]string, error) {
 		return nil, fmt.Errorf("translate: %s produced empty output", t.command)
 	}
 
-	return splitSections(stdout, len(sections))
+	response, err := parseResult(stdout)
+	if err != nil {
+		return nil, fmt.Errorf("translate: %w", err)
+	}
+	if strings.TrimSpace(response) == "" {
+		return nil, fmt.Errorf("translate: %s returned an empty response", t.command)
+	}
+
+	return splitSections(response, len(sections))
+}
+
+// encodeInput wraps prompt in a single stream-json user message line.
+func encodeInput(prompt string) (string, error) {
+	b, err := json.Marshal(map[string]any{
+		"event":   "user",
+		"message": map[string]string{"content": prompt},
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(b) + "\n", nil
+}
+
+// streamEvent is the part of an agy stream-json output line that
+// parseResult reads.
+type streamEvent struct {
+	Event  string `json:"event"`
+	Result struct {
+		Status   string `json:"status"`
+		Response string `json:"response"`
+		Error    string `json:"error"`
+	} `json:"result"`
+}
+
+// parseResult returns the response of the result event in agy's stream-json
+// output. It returns an error when there is no result event or its status
+// is not SUCCESS.
+func parseResult(stdout string) (string, error) {
+	sc := bufio.NewScanner(strings.NewReader(stdout))
+	sc.Buffer(make([]byte, 0, 64*1024), len(stdout)+1)
+	for sc.Scan() {
+		var ev streamEvent
+		if json.Unmarshal(sc.Bytes(), &ev) != nil || ev.Event != "result" {
+			continue
+		}
+		if ev.Result.Status != "SUCCESS" {
+			return "", fmt.Errorf("agy result status %q: %s", ev.Result.Status, ev.Result.Error)
+		}
+		return ev.Result.Response, nil
+	}
+	if err := sc.Err(); err != nil {
+		return "", fmt.Errorf("read agy output: %w", err)
+	}
+	return "", fmt.Errorf("agy output has no result event")
 }
 
 // runSubprocess is the real runFunc: it runs command with args, writing
