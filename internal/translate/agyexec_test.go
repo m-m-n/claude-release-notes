@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 )
@@ -359,5 +360,88 @@ func TestDefaultArgs_NotShared(t *testing.T) {
 
 	if second := defaultArgs(); second[0] != want {
 		t.Fatalf("defaultArgs returned a shared slice: got %q after mutating an earlier result", second[0])
+	}
+}
+
+// TestDefaultArgs_LockedDown pins the settings that keep agy from acting on
+// instructions hidden in the release-note text: every tool permission is
+// denied, nothing is allowed, and access outside the workspace is off.
+func TestDefaultArgs_LockedDown(t *testing.T) {
+	args := defaultArgs()
+
+	hasSandbox := false
+	settingsJSON := ""
+	for i, a := range args {
+		if a == "--sandbox" {
+			hasSandbox = true
+		}
+		if a == "--settings" && i+1 < len(args) {
+			settingsJSON = args[i+1]
+		}
+	}
+	if !hasSandbox {
+		t.Fatalf("expected --sandbox in args, got %v", args)
+	}
+	if settingsJSON == "" {
+		t.Fatalf("expected --settings with a value in args, got %v", args)
+	}
+
+	var settings struct {
+		AllowNonWorkspaceAccess *bool `json:"allowNonWorkspaceAccess"`
+		Permissions             struct {
+			Allow []string `json:"allow"`
+			Deny  []string `json:"deny"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal([]byte(settingsJSON), &settings); err != nil {
+		t.Fatalf("--settings is not JSON: %v (%q)", err, settingsJSON)
+	}
+	if settings.AllowNonWorkspaceAccess == nil || *settings.AllowNonWorkspaceAccess {
+		t.Fatalf("expected allowNonWorkspaceAccess false, got %q", settingsJSON)
+	}
+	if len(settings.Permissions.Allow) != 0 {
+		t.Fatalf("expected no allowed permissions, got %v", settings.Permissions.Allow)
+	}
+	for _, want := range []string{
+		"read_file(*)", "write_file(*)", "command(*)", "mcp(*)",
+		"read_url(*)", "execute_url(*)", "download_url(*)", "unsandboxed(*)",
+	} {
+		found := false
+		for _, d := range settings.Permissions.Deny {
+			if d == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected %q in permissions.deny, got %v", want, settings.Permissions.Deny)
+		}
+	}
+}
+
+// TestRunSubprocess_EmptyTempDir checks that the subprocess runs in a fresh
+// empty directory, not the caller's working directory, and that the
+// directory is gone once the call returns.
+func TestRunSubprocess_EmptyTempDir(t *testing.T) {
+	out, err := runSubprocess("sh", []string{"-c", "pwd; ls -A"}, "")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimRight(out, "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected only the working directory in the output (empty dir), got %q", out)
+	}
+	dir := lines[0]
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if dir == cwd {
+		t.Fatalf("expected the subprocess to run outside the caller's directory %q", cwd)
+	}
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("expected the temp directory %q to be removed, stat err: %v", dir, err)
 	}
 }

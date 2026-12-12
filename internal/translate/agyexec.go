@@ -8,12 +8,22 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 )
 
 // defaultCommand is the translation subprocess.
 const defaultCommand = "agy"
+
+// lockedDownSettings is passed to agy's --settings. The release-note text
+// comes from outside, so every tool permission is denied: agy only answers
+// with text.
+const lockedDownSettings = `{"agentMode":"","toolPermission":"proceed-in-sandbox",` +
+	`"enableTerminalSandbox":true,"allowNonWorkspaceAccess":false,` +
+	`"permissions":{"allow":[],"deny":["read_file(*)","write_file(*)",` +
+	`"command(*)","mcp(*)","read_url(*)","execute_url(*)","download_url(*)",` +
+	`"unsandboxed(*)"]}}`
 
 // defaultArgs returns the fixed arguments passed to the command. The prompt
 // goes to stdin as a stream-json message, and the answer comes back in the
@@ -26,6 +36,7 @@ func defaultArgs() []string {
 		"--input-format", "stream-json",
 		"--output-format", "stream-json",
 		"--sandbox",
+		"--settings", lockedDownSettings,
 		"--disable-slash-commands",
 		"-p=",
 	}
@@ -130,11 +141,19 @@ func parseResult(stdout string) (string, error) {
 	return "", fmt.Errorf("agy output has no result event")
 }
 
-// runSubprocess is the real runFunc: it runs command with args, writing
-// stdin to the subprocess's standard input and returning its standard
-// output. A non-zero exit yields an error including a stderr excerpt.
+// runSubprocess is the real runFunc: it runs command with args in a fresh
+// empty temporary directory, writing stdin to the subprocess's standard
+// input and returning its standard output. A non-zero exit yields an error
+// including a stderr excerpt.
 func runSubprocess(command string, args []string, stdin string) (string, error) {
+	dir, err := os.MkdirTemp("", "claude-release-notes-translate-")
+	if err != nil {
+		return "", fmt.Errorf("create working directory: %w", err)
+	}
+	defer os.RemoveAll(dir)
+
 	cmd := exec.Command(command, args...)
+	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(stdin)
 
 	var stdout, stderr bytes.Buffer
